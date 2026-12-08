@@ -10,6 +10,12 @@ const app = document.getElementById('app');
 // allLists/allItems include things in the recycle bin; lists/items are only the live ones.
 const state = { user: null, allLists: [], allItems: [], lists: [], items: [], openListId: null, view: 'home', notice: null, toast: null };
 const BIN_DAYS = 30;
+// Read before Supabase tidies the address bar: did we arrive from a password reset email?
+const linkInfo = new URLSearchParams(location.hash.slice(1));
+state.recovering = linkInfo.get('type') === 'recovery';
+if (linkInfo.get('error_description')) state.signInMsg = linkInfo.get('error_code') === 'otp_expired'
+  ? 'That email link has expired or was already used. Tap "Forgot password?" to get a new one.'
+  : linkInfo.get('error_description');
 
 // ---------- tiny DOM helper ----------
 function h(tag, props = {}, ...kids) {
@@ -199,6 +205,52 @@ function signInScreen(message, isError) {
     email, pass,
     h('button', { class: 'btn', type: 'submit' }, 'Sign in'),
     h('button', { class: 'btn secondary', type: 'button', onclick: () => go('up') }, 'Create account'),
+    h('button', { class: 'linkbtn', type: 'button', onclick: () => app.replaceChildren(forgotScreen(email.value.trim())) }, 'Forgot password?'),
+    msg,
+  );
+}
+
+function forgotScreen(prefill) {
+  const email = h('input', { type: 'email', placeholder: 'Email', autocomplete: 'email', required: true, value: prefill || null });
+  const msg = h('div');
+  const show = (t, err) => { msg.replaceChildren(t ? h('div', { class: 'msg' + (err ? ' err' : '') }, t) : ''); };
+  async function send() {
+    if (!email.value) return show('Enter the email you signed up with.', true);
+    show('One moment…');
+    const { error } = await sb.auth.resetPasswordForEmail(email.value.trim(), { redirectTo: location.origin + location.pathname });
+    if (error) return show(error.message, true);
+    show('Check your email for a "Reset password" link. Open it on this device to choose a new password.');
+  }
+  return h('form', { class: 'stack', onsubmit: e => { e.preventDefault(); send(); } },
+    h('h1', {}, 'Reset password'),
+    h('p', { class: 'muted' }, "Enter your email and we'll send you a link to choose a new password."),
+    email,
+    h('button', { class: 'btn', type: 'submit' }, 'Send reset link'),
+    h('button', { class: 'btn secondary', type: 'button', onclick: () => app.replaceChildren(signInScreen()) }, 'Back to sign in'),
+    msg,
+  );
+}
+
+function newPasswordScreen(user) {
+  const pass = h('input', { type: 'password', placeholder: 'New password (6+ characters)', autocomplete: 'new-password', required: true, minlength: 6 });
+  const pass2 = h('input', { type: 'password', placeholder: 'Type it again', autocomplete: 'new-password', required: true, minlength: 6 });
+  const msg = h('div');
+  const show = (t, err) => { msg.replaceChildren(t ? h('div', { class: 'msg' + (err ? ' err' : '') }, t) : ''); };
+  async function save() {
+    if (pass.value.length < 6) return show('Use at least 6 characters.', true);
+    if (pass.value !== pass2.value) return show("The two passwords don't match.", true);
+    show('One moment…');
+    const { error } = await sb.auth.updateUser({ password: pass.value });
+    if (error) return show(error.message, true);
+    // Supabase now announces the updated sign-in, which opens the lists as usual.
+    state.recovering = false;
+    started = false;
+  }
+  return h('form', { class: 'stack newpass', onsubmit: e => { e.preventDefault(); save(); } },
+    h('h1', {}, 'Choose a new password'),
+    h('p', { class: 'muted' }, `For ${user.email}`),
+    pass, pass2,
+    h('button', { class: 'btn', type: 'submit' }, 'Save new password'),
     msg,
   );
 }
@@ -436,6 +488,11 @@ async function checkMember() {
 let started = false;
 async function handleSession(session) {
   const user = session?.user || null;
+  if (state.recovering && user) {
+    // Arrived from a reset email: ask for the new password before opening the lists.
+    if (!app.querySelector('.newpass')) app.replaceChildren(newPasswordScreen(user));
+    return;
+  }
   if (started && user?.id === state.user?.id) return;
   started = true;
   if (user && !(await checkMember())) {
@@ -454,7 +511,10 @@ async function handleSession(session) {
   }
 }
 // Run outside the auth callback (calling Supabase inside it can stall).
-sb.auth.onAuthStateChange((_event, session) => { setTimeout(() => handleSession(session), 0); });
+sb.auth.onAuthStateChange((event, session) => {
+  if (event === 'PASSWORD_RECOVERY') state.recovering = true;
+  setTimeout(() => handleSession(session), 0);
+});
 
 // Keep the Home Screen app up to date: check for a new version whenever it's opened,
 // and reload once when a new version takes over.
